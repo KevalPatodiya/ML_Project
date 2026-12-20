@@ -1,27 +1,37 @@
-"""UK Used Car Price Estimator - Streamlit app for ensemble_used_car_price.joblib.
+"""Streamlit app for the calibrated UK used car price ensemble.
 
 Run with:   streamlit run app.py
 """
 from __future__ import annotations
 
+import gzip
+import hashlib
 import io
 import json
+import os
+import shutil
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import joblib
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+import xgboost as xgb
+from scipy.special import ndtr
 
 import car_logic as cl
 
-APP_DIR = Path(__file__).parent
-MODEL_CANDIDATES = [APP_DIR / "ensemble_used_car_price.joblib", APP_DIR.parent / "ensemble_used_car_price.joblib"]
+APP_DIR = Path(__file__).resolve().parent
+MODEL_FILENAME = "weighted_soft_vote_ensemble.joblib"
+MODEL_DIR_VAR = "USED_CAR_MODEL_DIR"
 EXPECTED_SKLEARN = "1.5.2"   # the version the model file was trained and saved with
+XGB_THREADS = 2
 OTHER = "Other (type my own)"
 NOT_SPECIFIED = "(not specified)"
 BATCH_ROW_LIMIT = 10_000
+DERIVED_COLUMNS = {"log_mileage", "make_model"}
 
 ACCENT = "#2F6FED"
 GOOD = "#1F9D6B"
@@ -49,22 +59,68 @@ st.markdown(
 # --------------------------------------------------------------------------- #
 # Cached loaders
 # --------------------------------------------------------------------------- #
-@st.cache_resource(show_spinner="Loading the ensemble model (about 55 MB)...")
-def load_bundle():
-    path = next((p for p in MODEL_CANDIDATES if p.exists()), None)
+def xgb_digest(path: Path) -> bytes:
+    digest = hashlib.sha256()
+    with path.open("rb") as model_file:
+        for chunk in iter(lambda: model_file.read(8 * 1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.digest()
+
+
+def load_xgb(path: Path) -> xgb.Booster:
+    if path.suffix != ".gz":
+        return xgb.Booster(model_file=path)
+    with TemporaryDirectory(prefix="car-price-model-") as temporary:
+        unpacked = Path(temporary) / "model.ubj"
+        with gzip.open(path, "rb") as source, unpacked.open("wb") as target:
+            shutil.copyfileobj(source, target, length=8 * 1024 * 1024)
+        return xgb.Booster(model_file=unpacked)
+
+
+@st.cache_resource(show_spinner="Loading the calibrated ensemble and XGBoost models...")
+def load_bundle(configured_dir: str) -> dict:
+    search_dirs = [APP_DIR, APP_DIR.parent]
+    if configured_dir:
+        search_dirs.insert(0, Path(configured_dir).expanduser())
+    path = next((folder / MODEL_FILENAME for folder in search_dirs if (folder / MODEL_FILENAME).is_file()), None)
     if path is None:
-        raise FileNotFoundError("ensemble_used_car_price.joblib was not found next to app.py")
-    bundle = joblib.load(path)
-    for model_bundle in bundle["models"].values():       # stop trees printing progress
-        for value in model_bundle.values():
-            parts = value if isinstance(value, tuple) else (value,)
-            for part in parts:
-                if hasattr(part, "verbose"):
-                    try:
-                        part.verbose = 0
-                    except Exception:
-                        pass
-    return bundle
+        raise FileNotFoundError(f"Place {MODEL_FILENAME} next to app.py or set {MODEL_DIR_VAR}.")
+
+    saved = joblib.load(path)
+    if saved.get("model_type") != "weighted_soft_vote_price_ensemble":
+        raise ValueError(f"{path.name} needs to contain the weighted soft-voting export.")
+    members = saved["members"]
+    weights = np.array([member["weight"] for member in members], dtype=float)
+    if not np.all(np.isfinite(weights) & (weights > 0)) or weights.size == 0:
+        raise ValueError("The ensemble needs finite, positive weights.")
+
+    # The current three UBJ files have identical contents. Load that booster once.
+    boosters = {}
+    keys_by_path = {}
+    for member in members:
+        model = member["bundle"]
+        tree = model["tree"][1]
+        if hasattr(tree, "n_jobs"):
+            tree.set_params(n_jobs=1)
+        filename = model["xgboost_filename"]
+        folders = [path.parent, *search_dirs]
+        if member.get("xgb_dir"):
+            folders.append(Path(member["xgb_dir"]))
+        xgb_path = next((folder / filename for folder in folders if (folder / filename).is_file()), None)
+        if xgb_path is None:
+            raise FileNotFoundError(f"Could not find {filename}. Put the UBJ files next to the bundle or in {MODEL_DIR_VAR}.")
+
+        xgb_path = xgb_path.resolve()
+        if xgb_path not in keys_by_path:
+            keys_by_path[xgb_path] = xgb_digest(xgb_path)
+        model_key = keys_by_path[xgb_path]
+        if model_key not in boosters:
+            booster = load_xgb(xgb_path)
+            booster.set_param({"nthread": XGB_THREADS})
+            boosters[model_key] = booster
+        member["booster_key"] = model_key
+
+    return {**saved, "boosters": boosters, "weights": weights / weights.sum()}
 
 
 @st.cache_data(show_spinner=False)
@@ -74,12 +130,63 @@ def load_reference() -> dict:
 
 @st.cache_data(show_spinner=False)
 def load_market() -> pd.DataFrame:
-    return pd.read_csv(APP_DIR / "market_sample.csv.gz")
+    sample_path = APP_DIR / "market_sample.csv.gz"
+    if sample_path.is_file():
+        return pd.read_csv(sample_path)
+    columns = ["make", "model", "reg_year", "mileage_miles", "fuel", "transmission", "price_gbp"]
+    training = pd.read_csv(APP_DIR / "train_clean.csv", usecols=columns)
+    return (training.loc[training["price_gbp"] <= 1_000_000]
+            .sample(frac=1, random_state=42).groupby(["make", "model"], sort=False)
+            .head(120).reset_index(drop=True))
 
 
-REF = load_reference()
-OPT = REF["options"]
-GLOB = REF["global"]
+def predict_all(ensemble: dict, listings: pd.DataFrame) -> dict:
+    features = listings.assign(
+        log_mileage=np.log1p(listings["mileage_miles"]),
+        make_model=listings["make"].fillna("Unknown") + " | " + listings["model"].fillna("Unknown"),
+    )
+    prices, names = [], []
+    xgb_predictions = {}
+    for member in ensemble["members"]:
+        model = member["bundle"]
+        frame = features.loc[:, model["feature_columns"]]
+        tree_prep, tree = model["tree"]
+        lasso_prep, coefficients, intercept = model["lasso"]
+        tree_price = np.expm1(tree.predict(tree_prep.transform(frame)))
+        lasso_price = np.expm1(lasso_prep.transform(frame) @ coefficients + intercept)
+
+        key = member["booster_key"]
+        categories = model["xgboost_categories"]
+        # Share inference only when the feature order and categorical encodings also match.
+        cache_key = (key, tuple(frame.columns), tuple(categories.items()))
+        if cache_key not in xgb_predictions:
+            encoded = xgb.DMatrix(frame.astype(categories), enable_categorical=True, nthread=XGB_THREADS)
+            log_price = ensemble["boosters"][key].predict(encoded)
+            xgb_predictions[cache_key] = np.maximum(np.expm1(log_price).astype(float), 1.0)
+
+        parts = np.column_stack([tree_price, lasso_price, xgb_predictions[cache_key]])
+        correction_prep, correction = model["correction"]
+        correction_input = correction_prep.transform(frame).tocsr()
+        correction_input.sort_indices()
+        corrected = np.sum(parts * model["weights"], axis=1) + correction.predict(correction_input)
+        prices.append(corrected * model["price_multiplier"])
+        names.append(member["name"].lower().replace(" ", "_"))
+
+    matrix = np.column_stack(prices)
+    weights = ensemble["weights"]
+    cutoffs = np.asarray(ensemble["price_cutoffs"], dtype=float)
+    log_prices = np.log(np.maximum(matrix, 1.0))
+    cdf = ndtr((np.log(cutoffs) - log_prices[:, :, None]) / ensemble["log_spread"])
+    member_bands = np.diff(cdf, axis=2, prepend=0.0, append=1.0)
+    band_probs = np.sum(member_bands * weights[None, :, None], axis=1)
+    return {
+        "names": names,
+        "per_model": matrix,
+        "weighted_price": np.sum(matrix * weights, axis=1),
+        "band_probs": band_probs,
+        "band_index": band_probs.argmax(axis=1),
+        "band_names": list(ensemble["price_bands"]),
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -228,14 +335,14 @@ def gbp(value: float) -> str:
 
 
 def models_chart(res: dict) -> go.Figure:
-    labels = [cl.MODEL_LABELS.get(n, n) for n in res["names"]]
+    labels = [name.replace("_", " ").title() for name in res["names"]]
     prices = res["per_model"][0]
     fig = go.Figure(go.Bar(
         x=prices, y=labels, orientation="h", marker_color=ACCENT, opacity=0.85,
         text=[gbp(p) for p in prices], textposition="outside", cliponaxis=False,
         hovertemplate="%{y}<br>%{x:£,.0f}<extra></extra>",
     ))
-    fig.add_vline(x=float(res["mean_price"][0]), line_dash="dash", line_color=GOOD,
+    fig.add_vline(x=float(res["weighted_price"][0]), line_dash="dash", line_color=GOOD,
                   annotation_text="Final estimate", annotation_position="top")
     fig.update_xaxes(tickprefix="£", tickformat=",", rangemode="tozero")
     fig.update_yaxes(autorange="reversed")
@@ -251,7 +358,7 @@ def band_chart(res: dict) -> go.Figure:
         hovertemplate="%{x}<br>%{y:.1f}%<extra></extra>",
     ))
     fig.update_yaxes(range=[0, 115], ticksuffix="%")
-    return style(fig, 260, "How sure are the models about the price band?")
+    return style(fig, 260, "Weighted price-band scores")
 
 
 def deal_chart(asking: float, estimate: float) -> go.Figure:
@@ -276,7 +383,7 @@ def deal_chart(asking: float, estimate: float) -> go.Figure:
 # What-if sweeps (cached: the same question is not recomputed on every rerun)
 # --------------------------------------------------------------------------- #
 @st.cache_data(show_spinner=False, max_entries=48)
-def run_sweep(_bundle, car_json: str, variable: str, scale_mileage: bool) -> pd.DataFrame:
+def run_sweep(_bundle, model_dir: str, car_json: str, variable: str, scale_mileage: bool) -> pd.DataFrame:
     car = json.loads(car_json)
     base_age = max(cl.REF_YEAR - car["reg_year"], 1)
     miles_per_year = car["mileage_miles"] / base_age
@@ -310,7 +417,7 @@ def run_sweep(_bundle, car_json: str, variable: str, scale_mileage: bool) -> pd.
         for v in values:
             rows.append({**car, "seller_type": v}); labels.append(v)
 
-    prices = cl.estimate_prices(_bundle, cl.build_features(rows))
+    prices = predict_all(_bundle, cl.build_features(rows))["weighted_price"]
     return pd.DataFrame({"value": labels, "price": prices})
 
 
@@ -342,7 +449,7 @@ def sweep_chart(df: pd.DataFrame, variable: str, car: dict, current_price: float
 # Tabs
 # --------------------------------------------------------------------------- #
 def tab_estimate(res: dict, car: dict) -> None:
-    price = float(res["mean_price"][0])
+    price = float(res["weighted_price"][0])
     band = res["band_names"][int(res["band_index"][0])]
     band_prob = float(res["band_probs"][0, int(res["band_index"][0])]) * 100
 
@@ -353,10 +460,9 @@ def tab_estimate(res: dict, car: dict) -> None:
 
     m1, m2, m3 = st.columns(3)
     m1.metric("Estimated asking price", gbp(price))
-    m2.metric("Likely range (±10%)", f"{gbp(price * 0.9)} – {gbp(price * 1.1)}")
-    m3.metric("Price band", band, f"{band_prob:.0f}% sure", delta_color="off")
-    st.caption("In testing on 88,120 unseen listings, about 3 in 4 estimates landed within 10% of the real asking price. "
-               "Treat the range as a guide, not a guarantee.")
+    m2.metric("±10% of estimate", f"{gbp(price * 0.9)} – {gbp(price * 1.1)}")
+    m3.metric("Price band", band, f"{band_prob:.0f}% band score", delta_color="off")
+    st.caption("The saved ensemble landed within 10% of the asking price on 78.976% of 88,120 benchmark listings.")
 
     left, right = st.columns(2)
     left.plotly_chart(models_chart(res), use_container_width=True)
@@ -379,7 +485,7 @@ def tab_estimate(res: dict, car: dict) -> None:
         st.plotly_chart(deal_chart(asking, price), use_container_width=True)
 
 
-def tab_whatif(bundle: dict, car: dict, price: float) -> None:
+def tab_whatif(bundle: dict, model_dir: str, car: dict, price: float) -> None:
     st.markdown("### What would change the price?")
     st.write("Pick one thing to vary. Everything else about the car stays as you described it in the sidebar.")
     c1, c2 = st.columns([2, 3])
@@ -389,7 +495,7 @@ def tab_whatif(bundle: dict, car: dict, price: float) -> None:
     if variable == "Registration year":
         scale = c2.toggle("Keep yearly mileage the same (older car = more miles)", value=True, key="sweep_scale")
     with st.spinner("Re-estimating..."):
-        df = run_sweep(bundle, json.dumps(car, sort_keys=True), variable, scale)
+        df = run_sweep(bundle, model_dir, json.dumps(car, sort_keys=True), variable, scale)
     st.plotly_chart(sweep_chart(df, variable, car, price), use_container_width=True)
     if variable == "Fuel type":
         st.caption("Other specs (power, CO₂, tax, body) are kept the same, so unusual combinations may be unrealistic.")
@@ -401,7 +507,11 @@ def tab_whatif(bundle: dict, car: dict, price: float) -> None:
 
 def tab_market(car: dict, price: float) -> None:
     st.markdown("### Where does this car sit in the market?")
-    market = load_market()
+    try:
+        market = load_market()
+    except FileNotFoundError:
+        st.info("Place market_sample.csv.gz or train_clean.csv next to app.py to enable market comparisons.")
+        return
     comps = market[(market["make"] == car["make"]) & (market["model"] == car["model"])]
     scope = f"{car['make']} {car['model']}"
     if len(comps) < 30:
@@ -463,10 +573,17 @@ def tab_batch(bundle: dict) -> None:
         if len(raw) > BATCH_ROW_LIMIT:
             st.warning(f"Only the first {BATCH_ROW_LIMIT:,} rows were used.")
             raw = raw.head(BATCH_ROW_LIMIT)
-        raw = raw.drop(columns=["log_price", "is_high_value", "price_eur"], errors="ignore")
+        raw = raw.drop(columns=["log_price", "is_high_value", "price_eur", "price_evaluation"], errors="ignore")
+        if raw.empty:
+            st.info("Upload a CSV with at least one listing.")
+            return
         with st.spinner(f"Estimating {len(raw):,} cars..."):
-            filled = cl.fill_batch_defaults(raw, REF)
-            out = cl.predict_all(bundle, cl.build_features(filled))
+            required = {column for member in bundle["members"] for column in member["bundle"]["feature_columns"]}
+            if (required - DERIVED_COLUMNS).issubset(raw.columns):
+                features = raw
+            else:
+                features = cl.build_features(cl.fill_batch_defaults(raw, REF))
+            out = predict_all(bundle, features)
     except Exception as exc:  # show a readable message instead of a stack trace
         st.error(f"Could not process that file: {exc}")
         return
@@ -474,21 +591,23 @@ def tab_batch(bundle: dict) -> None:
     result = raw.copy()
     for i, name in enumerate(out["names"]):
         result[f"{name}_estimate_gbp"] = out["per_model"][:, i].round(0)
-    result["estimated_price_gbp"] = out["mean_price"].round(0)
+    result["estimated_price_gbp"] = out["weighted_price"].round(0)
     result["price_band"] = [out["band_names"][i] for i in out["band_index"]]
     result["band_confidence_pct"] = (out["band_probs"].max(axis=1) * 100).round(1)
     actual_col = next((c for c in ("price_gbp", "asking_price_gbp", "asking_price") if c in raw.columns), None)
     if actual_col:
         actual = pd.to_numeric(raw[actual_col], errors="coerce")
         result["difference_pct"] = ((actual - result["estimated_price_gbp"]) / result["estimated_price_gbp"] * 100).round(1)
+        valid_actual = actual.notna() & np.isfinite(actual) & (actual > 0)
 
     st.success(f"Estimated {len(result):,} cars.")
     k1, k2, k3 = st.columns(3)
     k1.metric("Cars priced", f"{len(result):,}")
     k2.metric("Median estimate", gbp(float(result["estimated_price_gbp"].median())))
-    if actual_col:
-        within = float((result["difference_pct"].abs() <= 10).mean() * 100)
-        k3.metric(f"Within 10% of {actual_col}", f"{within:.0f}%")
+    if actual_col and valid_actual.any():
+        absolute_error = np.abs(actual[valid_actual] - out["weighted_price"][valid_actual.to_numpy()])
+        within = float((absolute_error <= actual[valid_actual] * .10).mean() * 100)
+        k3.metric("Within 10% of asking price", f"{within:.1f}%")
     else:
         k3.metric("Highest estimate", gbp(float(result["estimated_price_gbp"].max())))
 
@@ -506,26 +625,26 @@ def tab_batch(bundle: dict) -> None:
 def tab_about(bundle: dict) -> None:
     st.markdown("### How the estimate is made")
     st.write(
-        "The app loads `ensemble_used_car_price.joblib`, which holds **three separately trained blends**. Each blend mixes a "
-        "linear model (Lasso or Ridge) with a tree model and then adds a Gradient Boosting correction in pounds. "
-        "The final price is the **average of the three**, and the price band comes from a **soft vote** over how likely each "
-        "model thinks every band is."
+        "Each model blends a tree estimator, log-price Lasso and XGBoost. It adds its tuned Gradient Boosting "
+        "correction in pounds, then applies the saved ×0.999 multiplier. The app uses the ensemble weights "
+        "for both the final asking-price estimate and the soft price-band vote."
     )
     rows = []
-    for name, mb in bundle["models"].items():
-        weights = {k: v for k, v in mb.items() if k.endswith("_weight")}
-        rows.append({"Model": cl.MODEL_LABELS.get(name, name),
-                     "Blend weights": ", ".join(f"{k.replace('_weight', '')} {v:.0%}" for k, v in weights.items())})
+    for member, weight in zip(bundle["members"], bundle["weights"]):
+        tree, lasso, xgboost = member["bundle"]["weights"]
+        rows.append({"Model": member["name"], "Ensemble weight": f"{weight:.0%}",
+                     "Base blend": f"{tree:.1%} tree / {lasso:.1%} Lasso / {xgboost:.0%} XGBoost"})
     st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
 
-    st.markdown("#### Test results (88,120 unseen listings, from `ensembling.ipynb`)")
+    st.markdown("#### Benchmark on 88,120 test listings")
     st.dataframe(pd.DataFrame([
-        ["Decision Tree + Lasso + GB", 75.51, 1416, 0.885, 94.84],
-        ["Random Forest + Lasso + GB", 75.01, 1447, 0.890, 94.75],
-        ["Extra Trees + Ridge + GB", 75.07, 1476, 0.883, 94.73],
-        ["Average of the three (used here)", 75.59, 1414, 0.890, 94.86],
-    ], columns=["Model", "Within 10% (%)", "MAE (£)", "R²", "Band accuracy (%)"]),
+        ["Decision Tree blend", 78.965, 1324.25, 13474.05, 8.030],
+        ["Random Forest blend", 78.923, 1335.09, 13675.61, 8.043],
+        ["Extra Trees blend", 78.913, 1334.74, 13697.04, 8.041],
+        ["Weighted soft vote (60 / 25 / 15)", 78.976, 1325.98, 13552.95, 8.024],
+    ], columns=["Model", "Within 10% (%)", "MAE (£)", "RMSE (£)", "MAPE (%)"]),
         hide_index=True, use_container_width=True)
+    st.caption("The weighted vote placed 95.407% of test listings in the correct price band.")
 
     st.markdown("#### Good to know")
     st.markdown(
@@ -542,6 +661,7 @@ def tab_about(bundle: dict) -> None:
 # Main
 # --------------------------------------------------------------------------- #
 def main() -> None:
+    global REF, OPT, GLOB
     st.title("🚗 UK Used Car Price Estimator")
     st.write("Describe a car in the sidebar and an ensemble of three machine-learning models estimates its asking price.")
 
@@ -551,11 +671,12 @@ def main() -> None:
                    f"{EXPECTED_SKLEARN}. If loading fails or predictions look odd, run "
                    f"`pip install -r requirements.txt` in a fresh environment.")
     try:
-        bundle = load_bundle()
+        model_dir = os.environ.get(MODEL_DIR_VAR, "")
+        bundle = load_bundle(model_dir)
+        REF = load_reference()
+        OPT, GLOB = REF["options"], REF["global"]
     except Exception as exc:
-        st.error(f"The model could not be loaded: {exc}")
-        st.info("Check that `ensemble_used_car_price.joblib` sits next to `app.py` and that the packages in "
-                "`requirements.txt` (especially scikit-learn 1.5.2 and numpy 1.26) are installed.")
+        st.error(f"The app assets could not be loaded: {exc}")
         st.stop()
 
     init_state()
@@ -563,17 +684,17 @@ def main() -> None:
     car = current_car()
 
     try:
-        res = cl.predict_all(bundle, cl.build_features(car))
+        res = predict_all(bundle, cl.build_features(car))
     except Exception as exc:
         st.error(f"Prediction failed: {exc}")
         st.stop()
-    price = float(res["mean_price"][0])
+    price = float(res["weighted_price"][0])
 
     tabs = st.tabs(["💷 Estimate", "🎛 What-if", "📊 Market view", "📁 Batch", "ℹ️ About"])
     with tabs[0]:
         tab_estimate(res, car)
     with tabs[1]:
-        tab_whatif(bundle, car, price)
+        tab_whatif(bundle, model_dir, car, price)
     with tabs[2]:
         tab_market(car, price)
     with tabs[3]:
@@ -582,4 +703,5 @@ def main() -> None:
         tab_about(bundle)
 
 
-main()
+if __name__ == "__main__":
+    main()
